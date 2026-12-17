@@ -6,7 +6,6 @@
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
 
-#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -191,64 +190,80 @@ DitRunner* make_sparse_runner(const Model& m, const DiTParams& p,
     return new DitRunner(m, p, (int)coords.size(), n_cond, rcos, rsin);
 }
 
-std::vector<float> sample_flow(const FlowFwd& fwd, std::vector<float> sample,
-                               const FlowCond& cond, const FlowCond& neg_cond, const SamplerParams& sp,
-                               std::vector<std::vector<float>>* trace) {
-    return sample_flow_multi(fwd, std::move(sample), std::vector<FlowCond>{ cond }, MultiView{}, neg_cond, sp, trace);
+// One guided velocity: guidance interval already folded into `gs`, then CFG and CFG-rescale,
+// exactly as the reference ClassifierFreeGuidanceSamplerMixin. `neg_cached` (when non-null) is
+// the negative branch's velocity at this (x_t, t), reused instead of running a forward;
+// `neg_out` (when non-null) receives the negative velocity this call computed or reused.
+// The arithmetic order is the historical sample_flow's -- the N=1 guarantee depends on it.
+static void guided_velocity(const FlowFwd& fwd, const std::vector<float>& sample, float t, float gs,
+                            const FlowCond& cond, const FlowCond& neg_cond, const SamplerParams& sp,
+                            const std::vector<float>* neg_cached, std::vector<float>& pred,
+                            std::vector<float>* neg_out, int& n_fwd) {
+    static const bool no_fix = std::getenv("TRELLIS_NOFIX") != nullptr;
+    const float sm = sp.sigma_min;
+    const size_t Nst = sample.size();
+    const float tscaled = 1000.0f * t;
+    if (gs == 1.0f) {
+        pred = fwd(sample, tscaled, cond);
+        ++n_fwd;
+        return;
+    }
+    if (gs == 0.0f) {
+        if (neg_cached) pred = *neg_cached;
+        else { pred = fwd(sample, tscaled, neg_cond); ++n_fwd; }
+        if (neg_out && neg_out != neg_cached) *neg_out = pred;
+        return;
+    }
+    std::vector<float> pos = fwd(sample, tscaled, cond);
+    ++n_fwd;
+    std::vector<float> neg_local;
+    const std::vector<float>* negp = neg_cached;
+    if (!negp) { neg_local = fwd(sample, tscaled, neg_cond); ++n_fwd; negp = &neg_local; }
+    const std::vector<float>& neg = *negp;
+    pred.resize(Nst);
+    for (size_t k = 0; k < Nst; ++k) pred[k] = gs * pos[k] + (1 - gs) * neg[k];
+    if (sp.guidance_rescale > 0.0f) {
+        const float a = 1 - sm, b = sm + (1 - sm) * t;
+        double mp = 0, mc = 0;
+        std::vector<float> x0p(Nst), x0c(Nst);
+        for (size_t k = 0; k < Nst; ++k) { x0p[k] = a*sample[k] - b*pos[k]; x0c[k] = a*sample[k] - b*pred[k]; mp += x0p[k]; mc += x0c[k]; }
+        mp /= Nst; mc /= Nst;
+        double vp = 0, vc = 0;
+        for (size_t k = 0; k < Nst; ++k) { vp += (x0p[k]-mp)*(x0p[k]-mp); vc += (x0c[k]-mc)*(x0c[k]-mc); }
+        float ratio = vc > 0 ? (float)(std::sqrt(vp/(Nst-1)) / std::sqrt(vc/(Nst-1))) : 1.0f;
+        // OOD inputs (e.g. a thin figure at HR) can make vc tiny -> ratio explodes -> the
+        // rescaled velocity blows the latent past representable range over the 12 steps ->
+        // all-NaN SLAT. Clamp ratio to a sane band: it sits at ~1.0 for in-distribution
+        // props (a no-op there), and only bites on the pathological tail. (TRELLIS_NOFIX=1
+        // restores the raw behaviour for A/B.)
+        if (!no_fix) { if (!std::isfinite(ratio)) ratio = 1.0f; ratio = fminf(fmaxf(ratio, 0.2f), 5.0f); }
+        float gr = sp.guidance_rescale;
+        for (size_t k = 0; k < Nst; ++k) { float x0r = x0c[k]*ratio; float x0 = gr*x0r + (1-gr)*x0c[k]; pred[k] = (a*sample[k] - x0) / b; }
+    }
+    if (neg_out && neg_out != neg_cached) {
+        if (negp == &neg_local) *neg_out = std::move(neg_local);
+        else *neg_out = neg;
+    }
 }
 
-std::vector<float> sample_flow_multi(const FlowFwd& fwd, std::vector<float> sample,
-                                     const std::vector<FlowCond>& conds, const MultiView& mv,
-                                     const FlowCond& neg_cond, const SamplerParams& sp,
-                                     std::vector<std::vector<float>>* trace) {
-    if (conds.empty()) throw std::runtime_error("sample_flow_multi: no conditioning");
-    const int n_views = (int)conds.size();
-    // Normalized per-view weights (missing entries count 1; a zero weight drops the view).
-    std::vector<double> w((size_t)n_views, 1.0);
-    for (int v = 0; v < n_views && v < (int)mv.weights.size(); ++v) w[(size_t)v] = std::max(0.0f, mv.weights[(size_t)v]);
-    double wsum = 0; for (double x : w) wsum += x;
-    if (wsum <= 0) throw std::runtime_error("sample_flow_multi: every view weight is zero");
-    for (double& x : w) x /= wsum;
-    std::vector<double> credit((size_t)n_views, 0.0);   // stochastic: weighted round-robin state
-    const float sm = sp.sigma_min;
+// The Euler loop shared by the single- and multi-view samplers: timestep schedule, guidance
+// interval, safety net, progress, trace. `velocity` fills `pred` for one step.
+using StepVelocity = std::function<void(const std::vector<float>& sample, float t, float gs,
+                                        std::vector<float>& pred, int& n_fwd)>;
+static std::vector<float> euler_loop(std::vector<float> sample, const SamplerParams& sp,
+                                     std::vector<std::vector<float>>* trace, int n_views,
+                                     const StepVelocity& velocity) {
     const size_t Nst = sample.size();
     std::vector<float> ts(sp.steps + 1);
     for (int i = 0; i <= sp.steps; ++i) {
         float t = 1.0f - (float)i / sp.steps;
         ts[i] = sp.rescale_t * t / (1.0f + (sp.rescale_t - 1.0f) * t);
     }
-    std::vector<float> pos, neg, pred(Nst);
+    std::vector<float> pred(Nst);
     static const bool dbg_step = std::getenv("TRELLIS_DBG_STEP") != nullptr;
     static const bool no_fix   = std::getenv("TRELLIS_NOFIX") != nullptr;  // robustness guards ON by default
     const auto tflow0 = std::chrono::steady_clock::now();
     int n_fwd = 0;
-    // Conditional velocity at flow time t. Outside [t_lo, t_hi] the first view conditions alone.
-    // Inside: stochastic picks one view per step by weighted round-robin (the view furthest
-    // behind its share; equal weights give 0,1,...,N-1,0,...), multidiffusion takes the
-    // weighted mean of every view's velocity.
-    auto fwd_pos = [&](float t, float tscaled) {
-        const bool active = n_views > 1 && t >= mv.t_lo && t <= mv.t_hi;
-        if (!active) { ++n_fwd; return fwd(sample, tscaled, conds[0]); }
-        if (!mv.average) {
-            int best = 0;
-            for (int v = 0; v < n_views; ++v) {
-                credit[(size_t)v] += w[(size_t)v];
-                if (credit[(size_t)v] > credit[(size_t)best] + 1e-9) best = v;
-            }
-            credit[(size_t)best] -= 1.0;
-            ++n_fwd;
-            return fwd(sample, tscaled, conds[(size_t)best]);
-        }
-        std::vector<float> acc;
-        for (int v = 0; v < n_views; ++v) {
-            if (w[(size_t)v] <= 0) continue;
-            const std::vector<float> o = fwd(sample, tscaled, conds[(size_t)v]); ++n_fwd;
-            const float wv = (float)w[(size_t)v];
-            if (acc.empty()) { acc.resize(o.size()); for (size_t k = 0; k < o.size(); ++k) acc[k] = wv * o[k]; }
-            else for (size_t k = 0; k < acc.size(); ++k) acc[k] += wv * o[k];
-        }
-        return acc;
-    };
     auto fstats = [](const std::vector<float>& v, size_t& bad, double& mx) {
         bad = 0; mx = 0; for (float x : v) { if (!std::isfinite(x)) bad++; else if (std::fabs(x) > mx) mx = std::fabs(x); }
     };
@@ -274,36 +289,7 @@ std::vector<float> sample_flow_multi(const FlowFwd& fwd, std::vector<float> samp
     for (int i = 0; i < sp.steps; ++i) {
         const float t = ts[i], tprev = ts[i + 1];
         const float gs = (sp.gi0 <= t && t <= sp.gi1) ? sp.guidance_strength : 1.0f;
-        const float tscaled = 1000.0f * t;
-        if (gs == 1.0f) {
-            pred = fwd_pos(t, tscaled);
-        } else if (gs == 0.0f) {
-            pred = fwd(sample, tscaled, neg_cond);
-            ++n_fwd;
-        } else {
-            pos = fwd_pos(t, tscaled);
-            neg = fwd(sample, tscaled, neg_cond);
-            ++n_fwd;
-            for (size_t k = 0; k < Nst; ++k) pred[k] = gs * pos[k] + (1 - gs) * neg[k];
-            if (sp.guidance_rescale > 0.0f) {
-                const float a = 1 - sm, b = sm + (1 - sm) * t;
-                double mp = 0, mc = 0;
-                std::vector<float> x0p(Nst), x0c(Nst);
-                for (size_t k = 0; k < Nst; ++k) { x0p[k] = a*sample[k] - b*pos[k]; x0c[k] = a*sample[k] - b*pred[k]; mp += x0p[k]; mc += x0c[k]; }
-                mp /= Nst; mc /= Nst;
-                double vp = 0, vc = 0;
-                for (size_t k = 0; k < Nst; ++k) { vp += (x0p[k]-mp)*(x0p[k]-mp); vc += (x0c[k]-mc)*(x0c[k]-mc); }
-                float ratio = vc > 0 ? (float)(std::sqrt(vp/(Nst-1)) / std::sqrt(vc/(Nst-1))) : 1.0f;
-                // OOD inputs (e.g. a thin figure at HR) can make vc tiny -> ratio explodes -> the
-                // rescaled velocity blows the latent past representable range over the 12 steps ->
-                // all-NaN SLAT. Clamp ratio to a sane band: it sits at ~1.0 for in-distribution
-                // props (a no-op there), and only bites on the pathological tail. (TRELLIS_NOFIX=1
-                // restores the raw behaviour for A/B.)
-                if (!no_fix) { if (!std::isfinite(ratio)) ratio = 1.0f; ratio = fminf(fmaxf(ratio, 0.2f), 5.0f); }
-                float gr = sp.guidance_rescale;
-                for (size_t k = 0; k < Nst; ++k) { float x0r = x0c[k]*ratio; float x0 = gr*x0r + (1-gr)*x0c[k]; pred[k] = (a*sample[k] - x0) / b; }
-            }
-        }
+        velocity(sample, t, gs, pred, n_fwd);
         // Safety net: never integrate a non-finite velocity (one poisoned tap would spread to the
         // whole latent on the next attention). A no-op when everything is finite.
         if (!no_fix) for (size_t k = 0; k < Nst; ++k) if (!std::isfinite(pred[k])) pred[k] = 0.0f;
@@ -315,12 +301,138 @@ std::vector<float> sample_flow_multi(const FlowFwd& fwd, std::vector<float> samp
         if (trace) trace->push_back(sample);
     }
     if (tty) printf("\n");
-    printf("      [flow] %d steps, %d forwards, %.1fs", sp.steps, n_fwd,
-           std::chrono::duration<double>(std::chrono::steady_clock::now() - tflow0).count());
-    if (n_views > 1) printf("  (%d views, %s)", n_views, mv.average ? "multidiffusion" : "stochastic");
-    printf("\n");
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - tflow0).count();
+    if (n_views > 1) printf("      [flow] %d steps, %d forwards, %d views, %.1fs\n", sp.steps, n_fwd, n_views, secs);
+    else             printf("      [flow] %d steps, %d forwards, %.1fs\n", sp.steps, n_fwd, secs);
     fflush(stdout);
     return sample;
+}
+
+std::vector<float> sample_flow(const FlowFwd& fwd, std::vector<float> sample,
+                               const FlowCond& cond, const FlowCond& neg_cond, const SamplerParams& sp,
+                               std::vector<std::vector<float>>* trace) {
+    return euler_loop(std::move(sample), sp, trace, 1,
+        [&](const std::vector<float>& x, float t, float gs, std::vector<float>& pred, int& n_fwd) {
+            guided_velocity(fwd, x, t, gs, cond, neg_cond, sp, nullptr, pred, nullptr, n_fwd);
+        });
+}
+
+std::vector<float> sample_flow_mv(const FlowFwd& fwd, std::vector<float> sample,
+                                  const MultiViewCond& mv, const SamplerParams& sp,
+                                  std::vector<std::vector<float>>* trace) {
+    const int V = (int)mv.cond.size();
+    if (V <= 0) throw std::runtime_error("sample_flow_mv: no views");
+    // N=1 is the single-view sampler, bit for bit: same calls, same arithmetic, same log line.
+    if (V == 1) return sample_flow(fwd, std::move(sample), mv.cond[0], mv.neg, sp, trace);
+    static const bool no_fix = std::getenv("TRELLIS_NOFIX") != nullptr;
+    const size_t Nst = sample.size();
+
+    // Per-view scale (missing entries count 1; 0 drops the view), normalised to sum 1.
+    std::vector<double> sv((size_t)V, 1.0);
+    bool scaled = false;
+    for (int v = 0; v < V && v < (int)mv.view_weights.size(); ++v) {
+        sv[(size_t)v] = std::max(0.0f, mv.view_weights[(size_t)v]);
+        if (sv[(size_t)v] != 1.0) scaled = true;
+    }
+    double ssum = 0; for (double x : sv) ssum += x;
+    if (ssum <= 0) throw std::runtime_error("sample_flow_mv: every view weight is zero");
+    std::vector<double> wv(sv);
+    for (double& x : wv) x /= ssum;
+    // Outside [t_lo, t_hi] view 0 conditions alone, exactly as the single-view sampler would.
+    auto in_window = [&](float t) { return t >= mv.t_lo && t <= mv.t_hi; };
+    auto view0 = [&](const std::vector<float>& x, float t, float gs, std::vector<float>& pred, int& n_fwd) {
+        guided_velocity(fwd, x, t, gs, mv.cond[0], mv.neg, sp, nullptr, pred, nullptr, n_fwd);
+    };
+
+    if (mv.mode == MultiViewMode::Stochastic) {
+        // Weighted round-robin: each active step goes to the view furthest behind its share
+        // (equal weights give 0,1,...,V-1,0,...).
+        std::vector<double> credit((size_t)V, 0.0);
+        return euler_loop(std::move(sample), sp, trace, V,
+            [&](const std::vector<float>& x, float t, float gs, std::vector<float>& pred, int& n_fwd) {
+                int best = 0;
+                if (in_window(t)) {
+                    for (int v = 0; v < V; ++v) {
+                        credit[(size_t)v] += wv[(size_t)v];
+                        if (credit[(size_t)v] > credit[(size_t)best] + 1e-9) best = v;
+                    }
+                    credit[(size_t)best] -= 1.0;
+                }
+                guided_velocity(fwd, x, t, gs, mv.cond[(size_t)best], mv.neg, sp, nullptr, pred, nullptr, n_fwd);
+            });
+    }
+
+    if (mv.mode == MultiViewMode::MultiDiffusion) {
+        std::vector<float> neg;
+        return euler_loop(std::move(sample), sp, trace, V,
+            [&](const std::vector<float>& x, float t, float gs, std::vector<float>& pred, int& n_fwd) {
+                if (!in_window(t)) { view0(x, t, gs, pred, n_fwd); return; }
+                // The positive branch is the weighted mean of every view's conditional velocity;
+                // guidance (CFG + rescale) then runs once on it against the shared negative.
+                int n_pos = 0;
+                const FlowFwd mean_pos = [&](const std::vector<float>& xx, float ts, const FlowCond&) {
+                    std::vector<float> acc;
+                    for (int v = 0; v < V; ++v) {
+                        if (wv[(size_t)v] <= 0) continue;
+                        std::vector<float> o = fwd(xx, ts, mv.cond[(size_t)v]);
+                        ++n_pos;
+                        if (!no_fix) for (float& q : o) if (!std::isfinite(q)) q = 0.0f;
+                        const float w = (float)wv[(size_t)v];
+                        if (acc.empty()) { acc.resize(o.size()); for (size_t k = 0; k < o.size(); ++k) acc[k] = w * o[k]; }
+                        else for (size_t k = 0; k < acc.size(); ++k) acc[k] += w * o[k];
+                    }
+                    return acc;
+                };
+                const bool need_neg = gs != 1.0f;
+                if (need_neg) { neg = fwd(x, 1000.0f * t, mv.neg); ++n_fwd; }
+                guided_velocity(mean_pos, x, t, gs, mv.cond[0], mv.neg, sp,
+                                need_neg ? &neg : nullptr, pred, nullptr, n_fwd);
+                if (n_pos > 0) n_fwd += n_pos - 1;   // guided_velocity counted the mean as one
+            });
+    }
+
+    // Blend: per-token weights from the view directions, optionally scaled per view.
+    if (!mv.weights || mv.n_tok <= 0 || Nst % (size_t)mv.n_tok != 0)
+        throw std::runtime_error("sample_flow_mv: weights / token count do not match the sample");
+    const size_t N = (size_t)mv.n_tok;
+    const size_t C = Nst / N;
+    const float* weights = mv.weights;
+    std::vector<float> wscaled;
+    if (scaled) {
+        // w'[v,n] = w[v,n] * s_v, renormalised per token (left as is where every view is zeroed).
+        wscaled.assign(mv.weights, mv.weights + (size_t)V * N);
+        for (size_t n = 0; n < N; ++n) {
+            double sum = 0;
+            for (int v = 0; v < V; ++v) sum += (double)mv.weights[(size_t)v * N + n] * sv[(size_t)v];
+            if (sum <= 0) continue;
+            for (int v = 0; v < V; ++v)
+                wscaled[(size_t)v * N + n] = (float)((double)mv.weights[(size_t)v * N + n] * sv[(size_t)v] / sum);
+        }
+        weights = wscaled.data();
+    }
+    std::vector<float> view_pred, neg;
+    return euler_loop(std::move(sample), sp, trace, V,
+        [&](const std::vector<float>& x, float t, float gs, std::vector<float>& acc, int& n_fwd) {
+            if (!in_window(t)) { view0(x, t, gs, acc, n_fwd); return; }
+            // Every view's negative is the same zero tensor at the same (x_t, t): one forward
+            // serves all of them, so a guided step costs V+1 forwards instead of 2V.
+            const bool need_neg = gs != 1.0f;
+            if (need_neg) { neg = fwd(x, 1000.0f * t, mv.neg); ++n_fwd; }
+            acc.assign(Nst, 0.0f);
+            for (int v = 0; v < V; ++v) {
+                guided_velocity(fwd, x, t, gs, mv.cond[(size_t)v], mv.neg, sp,
+                                need_neg ? &neg : nullptr, view_pred, nullptr, n_fwd);
+                // Per-view safety net, so one bad view cannot poison the blend.
+                if (!no_fix) for (float& p : view_pred) if (!std::isfinite(p)) p = 0.0f;
+                const float* w = weights + (size_t)v * N;
+                for (size_t n = 0; n < N; ++n) {
+                    const float wn = w[n];
+                    float* a = acc.data() + n * C;
+                    const float* p = view_pred.data() + n * C;
+                    for (size_t c = 0; c < C; ++c) a[c] += p[c] * wn;
+                }
+            }
+        });
 }
 
 } // namespace trellis

@@ -22,14 +22,18 @@ bool write_glb(const char* path, const float* verts, int64_t V, const int32_t* f
 // double_sided=false matches the reference's remeshed output (consistent orientation);
 // pass true for un-remeshed fallback paths where winding is not guaranteed.
 // use_webp=false forces PNG textures even in a WebP-enabled build (--webp off).
-// normal_rgba: optional [T*T*4] tangent-space normal map (detail_bake.h) -> normalTexture.
-// mr_has_occlusion: the R channel of mr_rgba holds baked occlusion -> occlusionTexture on it.
-// The normal map is always lossless PNG: lossy WebP bands the low-contrast detail it carries.
+// nrm_rgba + tangents (both or neither): a [T*T*4] tangent-space normal map (always PNG)
+// and [V*4] glTF tangents (xyz + w) in TRELLIS space, from uv_bake's NormalSource bake;
+// adds a TANGENT accessor, a third image and material.normalTexture. Without them the
+// file layout is unchanged.
+// mr_has_occlusion: the R channel of mr_rgba holds baked ambient occlusion (detail_bake.h);
+// adds material.occlusionTexture pointing at the metallic-roughness image.
 bool write_glb_textured(const char* path, const float* verts, int64_t V, const float* uv,
                         const int32_t* faces, int64_t F,
                         const unsigned char* base_rgba, const unsigned char* mr_rgba, int T,
                         bool double_sided = false, int64_t seed = -1, const char* copyright = nullptr,
-                        bool use_webp = true, const unsigned char* normal_rgba = nullptr,
+                        bool use_webp = true,
+                        const unsigned char* nrm_rgba = nullptr, const float* tangents = nullptr,
                         bool mr_has_occlusion = false);
 
 // Debug helper: binary little-endian PLY in raw TRELLIS space (no axis swap).

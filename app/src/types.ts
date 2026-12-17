@@ -3,22 +3,83 @@
 export type Resolution = 512 | 1024 | 1536;
 export type BgRemoval = "auto" | "birefnet" | "threshold";
 export type Uv = "xatlas" | "box";
-/** How several views of one object are combined (server field multi_mode). */
-export type MultiMode = "stochastic" | "multidiffusion";
-/** Which flow stages see every view (server field multi_stages); the others use the main view. */
+export type FrontAxis = "-y" | "+y" | "+x" | "-x" | "ref-z" | "ref-x";
+export type ModelMode = "trellis" | "direct3d" | "pixal3d" | "texture-mesh";
+export type TexRes = "auto" | 512 | 1024;
+export type RetopoAtlas = 1024 | 2048 | 4096;
+/** How several views are combined at each flow step (server field multi_mode). */
+export type MultiMode = "blend" | "stochastic" | "multidiffusion";
+/** Which flow stages see every view (server field mv_stages); the others use the main view. */
 export type MultiStages = "all" | "shape,tex" | "tex";
 /** Orientations a seed-search candidate may take (server field seed_orientations). */
 export type SeedOrientations = "any" | "upright" | "input";
 
-/** Generation knobs mapped onto trellis-server's POST /generate form fields. */
+export interface ServerCapabilities {
+  multiview?: boolean;
+  models?: {
+    trellis?: boolean;
+    pixal3d?: boolean;
+    direct3d?: boolean;
+    direct3d_1024?: boolean;
+    direct3d_1536?: boolean;
+    texture_mesh?: boolean;
+  };
+  retopo?: boolean;
+}
+
+/** The server accepts at most this many images per request (front + extra views). */
+export const MAX_VIEWS = 12;
+
+/** An additional photo of the same object, taken from another direction.
+ *  az: 0 front, 90 right, 180 back, 270 left; el: +90 top, -90 bottom. */
+export interface ExtraView {
+  image: Blob;
+  name: string;
+  az: number;
+  el: number;
+}
+
+/** Optional mesh/image uploads for Direct3D-V3 and standalone mesh texturing. */
+export interface ExtraFiles {
+  textureMesh?: File | null;
+  coarseMesh?: File | null;
+  geomImage?: Blob | null;
+}
+
+/** Generation knobs mapped onto trellis-server's POST /jobs and POST /generate form fields. */
 export interface GenParams {
+  model?: ModelMode;
   resolution: Resolution;
   seed: number;
   bgRemoval: BgRemoval;
   uv: Uv;
   /** false => geometry only (server field texture=off). */
   texture: boolean;
-  /** Only sent with several input images. Absent on records saved before multi-view. */
+  texRes?: TexRes;
+  /** Direct3D-V3 sampling options. */
+  d3dSteps?: number;
+  d3dCfg?: number;
+  d3dMaxTokens?: number;
+  /** Pixal3D camera overrides. */
+  fov?: number;
+  meshScale?: number;
+  extendPixel?: number;
+  /** Gated native quad retopology + exact-UV atlas (trellis-retopo-atlas). */
+  retopo?: boolean;
+  retopoGrid?: Resolution;
+  retopoFirstFaces?: number;
+  retopoFinalFaces?: number;
+  retopoAtlas?: RetopoAtlas;
+  retopoNoWeldFill?: boolean;
+  retopoDualPbr?: boolean;
+  /** Multi-view blend sharpness (server field blend_temp; only sent with extra views). */
+  blendTempOverride?: number;
+  /** Multi-view front axis (server field front_axis; only sent with extra views). */
+  frontAxisOverride?: FrontAxis;
+  /** Camera direction of the main image (only sent with extra views; default 0, 0). */
+  mainAz?: number;
+  mainEl?: number;
+  /** Multi-view combination (only sent with extra views). Absent on older records = blend. */
   multiMode?: MultiMode;
   multiStages?: MultiStages;
   /** Weight of every view after the main one (server field view_weights "1,w,w..."); 1 = equal. */
@@ -35,12 +96,24 @@ export interface GenParams {
 }
 
 export const DEFAULT_PARAMS: GenParams = {
+  model: "trellis",
   resolution: 1024,
   seed: 42,
   bgRemoval: "auto",
   uv: "xatlas",
   texture: true,
-  multiMode: "stochastic",
+  texRes: "auto",
+  d3dSteps: 10,
+  d3dCfg: 7.0,
+  d3dMaxTokens: 20000,
+  retopo: false,
+  retopoGrid: 512,
+  retopoFirstFaces: 0,
+  retopoFinalFaces: 50000,
+  retopoAtlas: 4096,
+  retopoNoWeldFill: false,
+  retopoDualPbr: false,
+  multiMode: "blend",
   multiStages: "all",
   viewWeight: 1,
   seedSearch: 0,
@@ -49,9 +122,6 @@ export const DEFAULT_PARAMS: GenParams = {
   normalMap: false,
   cullHidden: false,
 };
-
-/** Upper bound on input views: each one costs a bg-removal + DINOv3 pass. */
-export const MAX_VIEWS = 8;
 
 /** Written by the installer, read by the Tauri shell + surfaced to the UI. */
 export interface AppConfig {
@@ -72,9 +142,16 @@ export interface GenRecord {
   id: string;
   ts: number;
   name: string;
-  params: GenParams;
-  input: Blob; // source image (the main view)
-  extraInputs?: Blob[]; // further views of the same object, in order
-  glb: Blob; // resulting model/gltf-binary
+  // Older records stored 2 and -y even when the request inherited server defaults.
+  params: GenParams & { blendTemp?: number; frontAxis?: FrontAxis };
+  input: Blob; // source image (the front view)
+  views?: ExtraView[]; // extra views (multi-view); absent on single-image records
+  /** Extra views of records saved by the multi-image branch before the merge (all at az 0). */
+  extraInputs?: Blob[];
+  glb: Blob | null; // resulting model/gltf-binary; null while pending
+  /** true while the server is still working on it (the entry survives reloads). */
+  pending?: boolean;
+  /** trellis-server job id of a pending entry, to resume polling after a reload. */
+  jobId?: string;
   thumb: Blob | null; // model-viewer snapshot for the gallery
 }

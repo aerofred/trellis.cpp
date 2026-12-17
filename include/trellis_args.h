@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "multiview.h"
 
 namespace trellis {
 
@@ -20,15 +21,10 @@ extern std::string g_backend;   // defined in trellis_model.cpp (TRELLIS_BACKEND
 enum class ModelFamily {
     Trellis,   // TRELLIS.2: cross-attention over every DINOv3 token
     Pixal3D,   // Pixal3D: 5 global tokens + per-token view-aligned projection
+    Direct3D,  // Direct3D-V3: sparse surface refiner (optionally textured by TRELLIS.2)
 };
 
 const char* model_family_name(ModelFamily f);
-
-// How several input views are combined in each flow stage (see SamplerParams/sample_flow).
-enum class MultiImageMode {
-    Stochastic,       // one view per sampler step, in turn: same cost as a single image
-    MultiDiffusion,   // every step averages the conditional velocity of all views: N x the forwards
-};
 
 // Every knob for one TRELLIS.2 image->3D run. Resolved as default -> environment
 // (the historical TRELLIS_* / GSS / GSH names) -> CLI flag, with the CLI winning.
@@ -36,22 +32,6 @@ enum class MultiImageMode {
 // launch defaults, then per request to apply overrides (resolution, bg removal, ...).
 struct TrellisParams {
     std::string image;                                          // input image (image->3D)
-    // Further views of the SAME object (repeat -i/--image). TRELLIS.2 conditions every flow
-    // stage on one image; with extra views each stage combines them per `multi_mode`
-    // (TRELLIS v1's multi-image samplers). Same pose and framing as `image`, or the views fight.
-    std::vector<std::string> extra_images;
-    MultiImageMode multi_mode = MultiImageMode::Stochastic;
-    // Which flow stages see the extra views (--multi-stages); the others use `image` alone.
-    // Shape from one clean view + texture from all of them keeps the silhouette of the main
-    // view while the extra views only inform the colours of what it cannot see.
-    bool multi_ss = true, multi_shape = true, multi_tex = true;
-    // Per-view weights, main view first (--view-weights 1,0.3): each view's share of the
-    // stochastic steps or of the multidiffusion mean. Missing entries count 1, 0 drops a view.
-    std::vector<float> view_weights;
-    // Flow-time window (1 = noise -> 0 = clean) where the extra views act (--multi-interval
-    // LO,HI); outside it the main view conditions alone. Early steps (t near 1) settle the
-    // overall shape, late ones the detail.
-    float multi_t_lo = 0.0f, multi_t_hi = 1.0f;
     std::string output = "model.glb";                           // output .glb
     std::string copyright;                                      // glTF asset.copyright metadata
     std::string models = "models";              // GGUF dir; override with --models DIR
@@ -117,15 +97,16 @@ struct TrellisParams {
                                 //   512, whose clean coarse PBR bakes onto the res-1024 mesh
                                 //   without the partial-coverage "skin" speckle); else force 512/1024
     int  webp     = -1;         // GLB texture encoding: -1 auto (WebP if built with it), 1 on, 0 off (PNG)
-    // Detail maps (--normal-map): bake the dense remeshed surface onto the simplified one as a
-    // tangent-space normal map (normalTexture) plus ambient occlusion in the R channel of the
-    // metallic-roughness image (occlusionTexture). See detail_bake.h.
-    bool  normal_map = false;
+    int  normal_map = 0;        // bake a tangent-space normal map from the remeshed shell onto the
+                                //   decimated mesh and add it to the GLB as a third texture
+                                //   (--normal-map [on|off], server "normal_map"; default off)
+    // Ambient occlusion baked with the normal map (--normal-map on): stored in the R channel of
+    // the metallic-roughness image and referenced as occlusionTexture. See detail_bake.h.
+    int   ao_rays    = 32;      // occlusion rays per texel (0 = normal map only)
+    float ao_radius  = 0.05f;   // occlusion distance, fraction of the object's [-0.5,0.5] cube
     // --cull-hidden: drop the simplified mesh's faces that cannot be seen from outside (closed
     // inner shells, enclosed sheets) before the UV unwrap, so the atlas only holds visible surface.
     bool  cull_hidden = false;
-    int   ao_rays    = 32;      // occlusion rays per texel (0 = normal map only)
-    float ao_radius  = 0.05f;   // occlusion distance, fraction of the object's [-0.5,0.5] cube
     bool f32      = false;      // f32 sparse-conv compute
     bool no_fa    = false;      // disable FlashAttention (manual softmax)
     int  fa_fast  = -1;         // FA precision: -1 auto (fast on HTP), 0 BF16/F32, 1 F16/fast
@@ -164,6 +145,42 @@ struct TrellisParams {
     bool retopo_dual_pbr = false;
     std::string retopo_workdir = ".codex/retopo/runs";
 
+    // ---- multi-view conditioning (docs/spec/30-multiview.md) ----
+    std::vector<ViewSpec> views;  // --view PATH[:AZ[:EL]] (repeatable). `image` (positional or
+                                  //   --image) is the front view and comes first.
+    float       blend_temp = 2.0f;   // --blend-temp: softmax temperature of the per-token blend
+    std::string front_axis = "-y";   // --front-axis -y|+y|+x|-x|ref-z|ref-x
+    float       yaw_offset = 0.0f;   // --yaw-offset DEG, added to every view's azimuth
+    unsigned    mv_stages  = 7;      // --mv-stages ss,shape,tex (bit0 ss, bit1 shape, bit2 tex)
+                                     //   (--multi-stages is an alias). Shape from one clean view
+                                     //   + texture from all keeps the main view's silhouette.
+    // How each stage combines the views (--multi-mode blend|stochastic|multidiffusion).
+    MultiViewMode multi_mode = MultiViewMode::Blend;
+    // Per-view weights, main view first (--view-weights 1,0.3): each view's share of the
+    // stochastic steps, of the multidiffusion mean, or of the per-token blend. Missing entries
+    // count 1, 0 drops a view.
+    std::vector<float> view_weights;
+    // Flow-time window (1 = noise -> 0 = clean) where the extra views act (--multi-interval
+    // LO,HI); outside it the main view conditions alone. Early steps (t near 1) settle the
+    // overall shape, late ones the detail.
+    float multi_t_lo = 0.0f, multi_t_hi = 1.0f;
+
+    // ---- mesh refinement (--refine-mesh, docs/spec/31-mesh-refine.md) ----
+    std::string refine_mesh;         // --refine-mesh in.glb|in.obj|in.ply
+    int         refine_coords  = -1; // --refine-coords auto|encoder|voxel (-1 auto, 0 voxel, 1 encoder)
+    bool        refine_restore = true;  // --refine-restore-transform on|off
+
+    // ---- arbitrary mesh PBR texturing (--texture-mesh) ----
+    std::string texture_mesh;        // input mesh (.glb/.gltf/.obj/.ply) to texture with TRELLIS.2
+
+    // ---- Direct3D-V3 geometry refiner (--model direct3d / --direct3d) ----
+    bool direct3d = false;           // run Direct3D-V3 geometry refiner (and optionally texture)
+    std::string coarse_mesh;         // optional coarse mesh for Direct3D-V3 (else TRELLIS.2 Stage-1)
+    std::string geom_image;          // optional separate image for Direct3D-V3 geometry conditioning
+    int   d3d_steps      = 10;       // Direct3D-V3 flow-matching steps (default 10)
+    float d3d_cfg        = 7.0f;     // Direct3D-V3 CFG scale (default 7.0)
+    int   d3d_max_tokens = 20000;    // Direct3D-V3 max active 8^3 patches per stage (default 20000)
+
     bool help = false;          // --help requested
 
     // 512 -> light single-res path; 1024/1536 -> cascade with that HR target.
@@ -180,6 +197,15 @@ void print_usage(const char* argv0, bool server);
 // error OR when --help was requested; check p.help to tell them apart.
 bool parse_args(int argc, char** argv, TrellisParams& p);
 bool parse_camera_arg(const std::string& name, const char* value, TrellisParams& p, std::string& error);
+
+// Multi-view stage list ("ss,shape,tex", "all", "none") -> TrellisParams::mv_stages bits.
+bool parse_mv_stages(const std::string& value, unsigned& out, std::string& error);
+// The ordered view list of a run: `image` (when set) is view 0 at az 0 / el 0, then `views`.
+// Shared by trellis-cli and trellis-server. Fails on no view, more than kMaxViews, a bad
+// --blend-temp / --front-axis, or a view list the selected family cannot use.
+bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::string& error);
+// BlendParams from the run's --blend-temp / --front-axis / --yaw-offset.
+bool blend_params_of(const TrellisParams& p, BlendParams& out, std::string& error);
 
 // ---- QEM face target (--faces / server field "faces") ----
 // The default postprocess quadric-simplifies the remeshed surface to a face budget before
@@ -202,24 +228,36 @@ bool parse_faces_arg(const char* value, TrellisParams& p, std::string& error);
 // full mesh) rather than silently ignoring it. Call after all params are applied.
 bool check_faces_compat(const TrellisParams& p, std::string& error);
 
-// ---- several input views (--multi-mode / --multi-stages, server fields of the same names) ----
-// "stochastic" | "multidiffusion".
+// ---- UV atlas size (--atlas / server field "atlas") ----
+// Side length in px of the square textures baked onto the mesh (base color + metallic/
+// roughness). Default 2048 for the cascade, 1024 at res 512 (trellis_cli.cpp, `T`).
+constexpr int kAtlasMin = 256;
+constexpr int kAtlasMax = 8192;     // 8192^2 RGBA is already ~256 MB per map while baking
+
+// Parse an atlas size ("2048"; "auto" restores the default). Shared by the CLI's --atlas
+// and trellis-server's "atlas" field, like parse_faces_arg.
+bool parse_atlas_arg(const char* value, TrellisParams& p, std::string& error);
+
+// ---- several input views: --multi-mode / --view-weights / --multi-interval (server fields of
+// the same names), on top of --view / --mv-stages ----
+// "blend" | "stochastic" | "multidiffusion".
 bool parse_multi_mode_arg(const char* value, TrellisParams& p, std::string& error);
-// Comma list of ss, shape, tex, or all.
-bool parse_multi_stages_arg(const char* value, TrellisParams& p, std::string& error);
 // Comma list of non-negative weights, one per view, main view first ("1,0.3").
 bool parse_view_weights_arg(const char* value, TrellisParams& p, std::string& error);
-// Comma list of seeds for the seed search, each >= 1 ("42,7,123").
+// "LO,HI" flow-time window, 0 <= LO <= HI <= 1 ("0,0.5": extra views only in the late steps).
+bool parse_multi_interval_arg(const char* value, TrellisParams& p, std::string& error);
+// --view-weights must not list more weights than there are views. Call after all params are
+// applied.
+bool check_multi_image_compat(const TrellisParams& p, std::string& error);
+
+// ---- seed search (--seeds / --seed-orientations, server fields of the same names) ----
+// Comma list of seeds, each >= 1 ("42,7,123").
 bool parse_seeds_arg(const char* value, TrellisParams& p, std::string& error);
 // "any" | "upright" | "input".
 bool parse_seed_orientations_arg(const char* value, TrellisParams& p, std::string& error);
-// Detail-map knobs shared by --ao-rays / --ao-radius and the server fields of the same names.
+
+// ---- detail maps: --ao-rays / --ao-radius (server fields of the same names) ----
 bool parse_ao_rays_arg(const char* value, TrellisParams& p, std::string& error);
 bool parse_ao_radius_arg(const char* value, TrellisParams& p, std::string& error);
-// "LO,HI" flow-time window, 0 <= LO <= HI <= 1 ("0,0.5": extra views only in the late steps).
-bool parse_multi_interval_arg(const char* value, TrellisParams& p, std::string& error);
-// Several views only work with the TRELLIS.2 flows (Pixal3D projects one camera view).
-// Call after all params are applied.
-bool check_multi_image_compat(const TrellisParams& p, std::string& error);
 
 }  // namespace trellis

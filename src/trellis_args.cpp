@@ -49,6 +49,20 @@ bool parse_faces_arg(const char* value, TrellisParams& p, std::string& error) {
     return true;
 }
 
+bool parse_atlas_arg(const char* value, TrellisParams& p, std::string& error) {
+    if (std::string(value) == "auto") { p.tex = -1; return true; }
+    char* end = nullptr;
+    errno = 0;
+    const long n = std::strtol(value, &end, 10);
+    if (end == value || *end || errno == ERANGE || n < kAtlasMin || n > kAtlasMax) {
+        error = "atlas must be an integer from " + std::to_string(kAtlasMin) + " to " +
+                std::to_string(kAtlasMax) + " (or auto)";
+        return false;
+    }
+    p.tex = (int)n;
+    return true;
+}
+
 bool check_faces_compat(const TrellisParams& p, std::string& error) {
     if (p.faces > 0 && p.decim >= 0) {
         error = "faces sets the QEM decimation target and cannot be combined with --decim";
@@ -58,29 +72,10 @@ bool check_faces_compat(const TrellisParams& p, std::string& error) {
 }
 
 bool parse_multi_mode_arg(const char* value, TrellisParams& p, std::string& error) {
-    const std::string v = value;
-    if      (v == "stochastic")     p.multi_mode = MultiImageMode::Stochastic;
-    else if (v == "multidiffusion") p.multi_mode = MultiImageMode::MultiDiffusion;
-    else { error = "unknown multi-mode: " + v + " (stochastic|multidiffusion)"; return false; }
-    return true;
-}
-
-bool parse_multi_stages_arg(const char* value, TrellisParams& p, std::string& error) {
-    bool ss = false, shape = false, tex = false;
-    const std::string list = value;
-    size_t s = 0;
-    while (s <= list.size()) {
-        size_t e = list.find(',', s);
-        if (e == std::string::npos) e = list.size();
-        const std::string w = list.substr(s, e - s);
-        if      (w == "ss")    ss = true;
-        else if (w == "shape") shape = true;
-        else if (w == "tex")   tex = true;
-        else if (w == "all")   ss = shape = tex = true;
-        else { error = "unknown multi-stages entry: " + w + " (ss|shape|tex|all)"; return false; }
-        s = e + 1;
+    if (!parse_multi_view_mode(value, p.multi_mode)) {
+        error = std::string("unknown multi-mode: ") + value + " (blend|stochastic|multidiffusion)";
+        return false;
     }
-    p.multi_ss = ss; p.multi_shape = shape; p.multi_tex = tex;
     return true;
 }
 
@@ -176,20 +171,84 @@ bool parse_multi_interval_arg(const char* value, TrellisParams& p, std::string& 
 }
 
 bool check_multi_image_compat(const TrellisParams& p, std::string& error) {
-    if (!p.extra_images.empty() && p.family == ModelFamily::Pixal3D) {
-        error = "several input images need the trellis model (Pixal3D projects one camera view)";
-        return false;
-    }
-    if (p.view_weights.size() > 1 + p.extra_images.size()) {
+    const size_t n_views = (p.image.empty() ? 0 : 1) + p.views.size();
+    if (n_views > 0 && p.view_weights.size() > n_views) {
         error = "view-weights has " + std::to_string(p.view_weights.size()) + " entries for " +
-                std::to_string(1 + p.extra_images.size()) + " view(s)";
+                std::to_string(n_views) + " view(s)";
         return false;
     }
     return true;
 }
 
+bool parse_mv_stages(const std::string& value, unsigned& out, std::string& error) {
+    if (value == "all")  { out = 7; return true; }
+    if (value == "none") { out = 0; return true; }
+    unsigned bits = 0;
+    size_t b = 0;
+    while (b <= value.size()) {
+        size_t e = value.find(',', b);
+        if (e == std::string::npos) e = value.size();
+        const std::string t = value.substr(b, e - b);
+        if      (t == "ss")    bits |= 1u;
+        else if (t == "shape") bits |= 2u;
+        else if (t == "tex")   bits |= 4u;
+        else { error = "mv-stages expects a comma list of ss,shape,tex (or all / none), got '" + value + "'"; return false; }
+        b = e + 1;
+    }
+    out = bits;
+    return true;
+}
+
+bool blend_params_of(const TrellisParams& p, BlendParams& out, std::string& error) {
+    BlendParams bp;
+    if (!(p.blend_temp > 0.0f) || !std::isfinite(p.blend_temp)) {
+        error = "blend-temp must be a positive number";
+        return false;
+    }
+    if (!std::isfinite(p.yaw_offset)) { error = "yaw-offset must be finite"; return false; }
+    if (!parse_front_axis(p.front_axis, bp.front)) {
+        error = "front-axis must be one of -y, +y, +x, -x, ref-z, ref-x (got '" + p.front_axis + "')";
+        return false;
+    }
+    bp.temperature = p.blend_temp;
+    bp.yaw_offset = p.yaw_offset;
+    out = bp;
+    return true;
+}
+
+bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::string& error) {
+    std::vector<ViewSpec> v;
+    if (!p.image.empty()) v.push_back(ViewSpec{ p.image, 0.0f, 0.0f });
+    for (const ViewSpec& s : p.views) v.push_back(s);
+    if (v.empty()) {
+        error = p.refine_mesh.empty() ? "no input image (give <image.png>, --image or --view)"
+                                      : "--refine-mesh needs at least one view image (--image or --view)";
+        return false;
+    }
+    if ((int)v.size() > kMaxViews) {
+        error = "at most " + std::to_string(kMaxViews) + " views are supported (got " + std::to_string(v.size()) + ")";
+        return false;
+    }
+    BlendParams bp;
+    if (!blend_params_of(p, bp, error)) return false;
+    if (p.family == ModelFamily::Pixal3D && (v.size() > 1 || !p.refine_mesh.empty())) {
+        error = "--model pixal3d does not support multi-view conditioning (--view) or --refine-mesh yet;"
+                " use --model trellis, or pass a single image.";
+        return false;
+    }
+    if ((p.family == ModelFamily::Direct3D || p.direct3d || !p.texture_mesh.empty()) &&
+        (v.size() > 1 || !p.refine_mesh.empty())) {
+        error = "--model direct3d and --texture-mesh use single-image conditioning and cannot be combined with --view or --refine-mesh";
+        return false;
+    }
+    out = std::move(v);
+    return true;
+}
+
 const char* model_family_name(ModelFamily f) {
-    return f == ModelFamily::Pixal3D ? "pixal3d" : "trellis";
+    if (f == ModelFamily::Pixal3D) return "pixal3d";
+    if (f == ModelFamily::Direct3D) return "direct3d";
+    return "trellis";
 }
 
 void print_usage(const char* argv0, bool server) {
@@ -205,30 +264,63 @@ void print_usage(const char* argv0, bool server) {
     }
     fprintf(stderr,
         "\n"
-        "  -i, --image PATH        input image                  (image->3D). Repeat it to give\n"
-        "                          more views of the same object (front, back, side...): each\n"
-        "                          flow stage is then conditioned on all of them\n"
-        "      --multi-mode MODE   how several -i views are combined (trellis model only):\n"
-        "                          stochastic (default) -- one view per sampler step, in turn;\n"
-        "                          same cost as one image.\n"
-        "                          multidiffusion -- every step averages all views; N x the\n"
-        "                          conditional flow forwards, usually the more faithful\n"
-        "      --multi-stages LIST which flow stages use every view: comma list of\n"
-        "                          ss, shape, tex, or all (default all); the others are\n"
-        "                          conditioned on the first image alone. tex keeps the main\n"
-        "                          view's geometry and takes only colours from the others\n"
+        "  -i, --image PATH        input image                  (image->3D). Repeat it to add\n"
+        "                          views (same as --view PATH, azimuth 0)\n"
+        "  -o, --output PATH       output .glb                  (default model.glb)\n"
+        "      --view PATH[:AZ[:EL]]  add a view of the same object (repeatable; multi-view\n"
+        "                          conditioning). AZ/EL in degrees: 0 front, 90 camera on the\n"
+        "                          object's right as seen from the front (viewer +X), 180 back,\n"
+        "                          270 left; EL +90 top. AZ may be a name: front|back|left|\n"
+        "                          right|top|bottom. The positional/--image input is view 0\n"
+        "                          (front). Up to 12 views; each costs one flow forward per step.\n"
+        "                            trellis-cli front.png out.glb --view back.png:180\n"
+        "                            trellis-cli --view f.png:0 --view r.png:90 --view b.png:180\n"
+        "                                        --view l.png:270 -o out.glb\n"
+        "      --blend-temp F      multi-view blend sharpness (softmax temperature, default 2.0)\n"
+        "      --front-axis NAME   where the object's front lies on the latent grid: -y (default,\n"
+        "                          TRELLIS canonical) | +y | +x | -x | ref-z | ref-x (the last two\n"
+        "                          reproduce ComfyUI-Trellis2's front_axis 'z' / 'x' exactly)\n"
+        "      --yaw-offset DEG    added to every view's azimuth (default 0)\n"
+        "      --mv-stages LIST    stages that use every view: ss,shape,tex | all | none (default\n"
+        "                          all; the others use the first view only). --multi-stages is\n"
+        "                          an alias. tex alone keeps the main view's geometry and takes\n"
+        "                          only colours from the others\n"
+        "      --multi-mode MODE   how the views are combined at each flow step:\n"
+        "                          blend (default) -- per-token mix by view direction (--view\n"
+        "                          azimuths); V+1 forwards per guided step.\n"
+        "                          stochastic -- one view per step, in turn; same cost as one\n"
+        "                          image. multidiffusion -- every step averages all views'\n"
+        "                          conditional velocities; V+1 forwards per guided step\n"
         "      --view-weights LIST weight per view, main first (e.g. 1,0.3): its share of the\n"
-        "                          stochastic steps or of the multidiffusion mean (default 1)\n"
+        "                          stochastic steps, of the multidiffusion mean or of the\n"
+        "                          per-token blend (default 1; 0 drops a view)\n"
         "      --multi-interval LO,HI  flow-time window where the extra views act (1 = noise,\n"
         "                          0 = clean; default 0,1). 0,0.5 keeps the main view's\n"
         "                          overall shape and lets the others refine the detail\n"
-        "  -o, --output PATH       output .glb                  (default model.glb)\n"
+        "      --refine-mesh PATH  re-generate an existing mesh (.glb/.gltf/.obj) from the view(s):\n"
+        "                          its voxels fix the shape SLAT coordinates; the sparse-structure\n"
+        "                          and LR stages are skipped\n"
+        "      --refine-coords M   auto (default) | encoder | voxel: where the refine coordinates\n"
+        "                          come from (encoder needs shape_enc.gguf; auto falls back to voxel)\n"
+        "      --refine-restore-transform on|off\n"
+        "                          map the refined mesh back to the input's position and scale\n"
+        "                          (default on)\n"
         "      --copyright TEXT    glTF asset.copyright metadata\n"
         "  -m, --models DIR        GGUF model directory\n"
-        "      --model FAMILY      trellis (default) | pixal3d — which flow weights the model\n"
-        "                          directory holds. pixal3d swaps the DINOv3 cross-attention for\n"
-        "                          view-aligned projection conditioning; the samplers, decoders\n"
-        "                          and every postprocessing stage are shared.\n"
+        "      --model FAMILY      trellis (default) | pixal3d | direct3d — which model family\n"
+        "                          to run. pixal3d swaps DINOv3 cross-attention for view-aligned\n"
+        "                          projection; direct3d runs Direct3D-V3 sparse surface refinement\n"
+        "                          (paired with TRELLIS.2 PBR texturing unless --no-texture).\n"
+        "      --texture-mesh PATH texture an existing mesh (.glb/.gltf/.obj/.ply) from the input\n"
+        "                          image using TRELLIS.2 shape_enc + tex_flow + tex_dec\n"
+        "      --direct3d          alias for --model direct3d\n"
+        "      --coarse-mesh PATH  coarse input mesh (.glb/.gltf/.obj/.ply) for Direct3D-V3\n"
+        "                          (if omitted, TRELLIS.2 Stage-1 generates one automatically)\n"
+        "      --geom-image PATH   separate image for Direct3D-V3 geometry conditioning\n"
+        "                          (default: same as --image)\n"
+        "      --d3d-steps N       Direct3D-V3 flow-matching steps               (default 10)\n"
+        "      --d3d-cfg F         Direct3D-V3 CFG scale                         (default 7.0)\n"
+        "      --d3d-max-tokens N  Direct3D-V3 max active 8^3 patches per stage  (default 20000)\n"
         "      --fov DEG           pixal3d: horizontal field of view of the input image, which\n"
         "                          fixes the projection camera (default 49.13, Pixal3D's own).\n"
         "                          Upstream estimates this with MoGe-2; that model is not ported,\n"
@@ -294,21 +386,21 @@ void print_usage(const char* argv0, bool server) {
         "                          UV unwrap; e.g. 50000 for a game prop\n"
         "      --decim GRID        legacy cluster-grid decimation instead of QEM\n"
         "                          (0 = keep the full-res mesh); not combinable with --faces\n"
-        "      --atlas PX          UV atlas size (default 2048 @1024 / 1024 @512)\n"
+        "      --atlas PX          UV atlas size, 256..8192 (default 2048 @1024 / 1024 @512)\n"
         "      --tex-res N         texture PBR resolution 512/1024 (default: auto — drops\n"
         "                          a dense res-1024 decode to a clean res-512 PBR volume)\n"
         "      --webp on|off       encode GLB textures as WebP (default: on when built with\n"
         "                          WebP support; off = PNG)\n"
-        "      --normal-map        bake the dense surface onto the simplified mesh: tangent-\n"
-        "                          space normal map (normalTexture, PNG, +<out>_normal.png) and\n"
-        "                          ambient occlusion in the R channel of the metallic-roughness\n"
-        "                          image (occlusionTexture). Pair with --faces for a game asset.\n"
-        "                          Frame: T = dP/du, B = dP/dv, N = smooth vertex normal\n"
+        "      --normal-map [on|off] bake the dense remeshed shell onto the decimated mesh:\n"
+        "                          tangent-space normal map (normalTexture + glTF tangents,\n"
+        "                          +<out>_normal.png) and ambient occlusion in the R channel of\n"
+        "                          the metallic-roughness image (occlusionTexture). Bare flag =\n"
+        "                          on (default off). Pair with --faces for a game asset\n"
+        "      --ao-rays N         occlusion rays per texel for --normal-map (default 32; 0 = none)\n"
+        "      --ao-radius F       occlusion distance, fraction of the object size (default 0.05)\n"
         "      --cull-hidden       drop faces that cannot be seen from outside (inner shells,\n"
         "                          enclosed sheets) before the UV unwrap: the atlas then only\n"
         "                          holds visible surface\n"
-        "      --ao-rays N         occlusion rays per texel for --normal-map (default 32; 0 = none)\n"
-        "      --ao-radius F       occlusion distance, fraction of the object size (default 0.05)\n"
         "      --dump-bg           also write the background-removal cutout as <out>_cutout.png\n"
         "      --dump-post PATH    write the raw decoded mesh + sparse PBR volume to PATH and\n"
         "                          exit (skips remesh/decimate/UV/bake/GLB) -- for external\n"
@@ -360,24 +452,61 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
 
         if      (a == "-h" || a == "--help")    { p.help = true; return false; }
         else if (a == "-i" || a == "--image")   { const char* v = need(a.c_str()); if (!v) return false;
-                                                  if (p.image.empty()) p.image = v; else p.extra_images.push_back(v); }
-        else if (a == "--multi-mode" || a == "--multi-stages" || a == "--view-weights" || a == "--multi-interval") {
+                                                  // A repeated -i adds a view at azimuth 0 (same as --view PATH).
+                                                  if (p.image.empty()) p.image = v; else p.views.push_back(ViewSpec{ v, 0.0f, 0.0f }); }
+        else if (a == "--multi-mode" || a == "--view-weights" || a == "--multi-interval") {
                                                   const char* v = need(a.c_str()); if (!v) return false;
                                                   std::string error;
                                                   const bool ok = a == "--multi-mode"   ? parse_multi_mode_arg(v, p, error)
-                                                                : a == "--multi-stages" ? parse_multi_stages_arg(v, p, error)
                                                                 : a == "--view-weights" ? parse_view_weights_arg(v, p, error)
                                                                                         : parse_multi_interval_arg(v, p, error);
                                                   if (!ok) {
                                                       fprintf(stderr, "[trellis] %s\n", error.c_str()); return false;
                                                   } }
         else if (a == "-o" || a == "--output")  { const char* v = need(a.c_str()); if (!v) return false; p.output = v; }
+        else if (a == "--view")                 { const char* v = need(a.c_str()); if (!v) return false;
+                                                  ViewSpec vs; std::string error;
+                                                  if (!parse_view_spec(v, vs, error)) { fprintf(stderr, "[trellis] %s\n", error.c_str()); return false; }
+                                                  p.views.push_back(vs); }
+        else if (a == "--blend-temp")           { const char* v = need(a.c_str()); if (!v) return false;
+                                                  char* end = nullptr; const float f = std::strtof(v, &end);
+                                                  if (end == v || *end || !std::isfinite(f) || f <= 0) { fprintf(stderr, "[trellis] --blend-temp must be a positive number\n"); return false; }
+                                                  p.blend_temp = f; }
+        else if (a == "--front-axis")           { const char* v = need(a.c_str()); if (!v) return false;
+                                                  FrontAxis fa;
+                                                  if (!parse_front_axis(v, fa)) { fprintf(stderr, "[trellis] --front-axis must be one of -y, +y, +x, -x, ref-z, ref-x\n"); return false; }
+                                                  p.front_axis = v; }
+        else if (a == "--yaw-offset")           { const char* v = need(a.c_str()); if (!v) return false;
+                                                  char* end = nullptr; const float f = std::strtof(v, &end);
+                                                  if (end == v || *end || !std::isfinite(f)) { fprintf(stderr, "[trellis] --yaw-offset must be a number of degrees\n"); return false; }
+                                                  p.yaw_offset = f; }
+        else if (a == "--mv-stages" || a == "--multi-stages") { const char* v = need(a.c_str()); if (!v) return false;
+                                                  std::string error;
+                                                  if (!parse_mv_stages(v, p.mv_stages, error)) { fprintf(stderr, "[trellis] %s\n", error.c_str()); return false; } }
+        else if (a == "--refine-mesh")          { const char* v = need(a.c_str()); if (!v) return false; p.refine_mesh = v; }
+        else if (a == "--refine-coords")        { const char* v = need(a.c_str()); if (!v) return false;
+                                                  if      (std::strcmp(v, "auto") == 0)    p.refine_coords = -1;
+                                                  else if (std::strcmp(v, "voxel") == 0)   p.refine_coords = 0;
+                                                  else if (std::strcmp(v, "encoder") == 0) p.refine_coords = 1;
+                                                  else { fprintf(stderr, "[trellis] --refine-coords must be auto, encoder or voxel\n"); return false; } }
+        else if (a == "--refine-restore-transform") { const char* v = need(a.c_str()); if (!v) return false;
+                                                  if      (std::strcmp(v,"on")==0  || std::strcmp(v,"1")==0 || std::strcmp(v,"true")==0)  p.refine_restore = true;
+                                                  else if (std::strcmp(v,"off")==0 || std::strcmp(v,"0")==0 || std::strcmp(v,"false")==0) p.refine_restore = false;
+                                                  else { fprintf(stderr, "[trellis] --refine-restore-transform must be on or off\n"); return false; } }
         else if (a == "--copyright")            { const char* v = need(a.c_str()); if (!v) return false; p.copyright = v; }
         else if (a == "-m" || a == "--models")  { const char* v = need(a.c_str()); if (!v) return false; p.models = v; }
         else if (a == "--model")                { const char* v = need(a.c_str()); if (!v) return false;
-                                                  if      (std::strcmp(v, "trellis") == 0) p.family = ModelFamily::Trellis;
-                                                  else if (std::strcmp(v, "pixal3d") == 0) p.family = ModelFamily::Pixal3D;
-                                                  else { fprintf(stderr, "[trellis] unknown model family: %s (trellis|pixal3d)\n", v); return false; } }
+                                                  if      (std::strcmp(v, "trellis") == 0)  { p.family = ModelFamily::Trellis;  p.direct3d = false; }
+                                                  else if (std::strcmp(v, "pixal3d") == 0)  { p.family = ModelFamily::Pixal3D;  p.direct3d = false; }
+                                                  else if (std::strcmp(v, "direct3d") == 0) { p.family = ModelFamily::Direct3D; p.direct3d = true;  }
+                                                  else { fprintf(stderr, "[trellis] unknown model family: %s (trellis|pixal3d|direct3d)\n", v); return false; } }
+        else if (a == "--texture-mesh")         { const char* v = need(a.c_str()); if (!v) return false; p.texture_mesh = v; }
+        else if (a == "--direct3d")             { p.family = ModelFamily::Direct3D; p.direct3d = true; }
+        else if (a == "--coarse-mesh")          { const char* v = need(a.c_str()); if (!v) return false; p.coarse_mesh = v; }
+        else if (a == "--geom-image")           { const char* v = need(a.c_str()); if (!v) return false; p.geom_image = v; }
+        else if (a == "--d3d-steps")            { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.d3d_steps) || p.d3d_steps <= 0) return false; }
+        else if (a == "--d3d-cfg")              { const char* v = need(a.c_str()); if (!v) return false; p.d3d_cfg = (float)atof(v); }
+        else if (a == "--d3d-max-tokens")       { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.d3d_max_tokens) || p.d3d_max_tokens <= 0) return false; }
         else if (a == "--fov" || a == "--mesh-scale" || a == "--extend-pixel") {
             const char* v = need(a.c_str()); if (!v) return false;
             std::string error;
@@ -408,7 +537,10 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "-s" || a == "--seed")    { const char* v = need(a.c_str()); if (!v) return false; p.seed = (uint32_t)atoi(v); }
         else if (a == "--res")                  { const char* v = need(a.c_str()); if (!v) return false; p.set_res(atoi(v)); }
         else if (a == "--max-tokens")           { const char* v = need(a.c_str()); if (!v) return false; p.max_tokens = atoi(v); }
-        else if (a == "--bg-removal")           { const char* v = need(a.c_str()); if (!v) return false; p.birefnet = (std::strcmp(v, "birefnet") == 0) ? 1 : 0; }
+        else if (a == "--bg-removal")           { const char* v = need(a.c_str()); if (!v) return false;
+                                                  if (std::strcmp(v, "auto") == 0) p.birefnet = -1;
+                                                  else if (std::strcmp(v, "birefnet") == 0) p.birefnet = 1;
+                                                  else p.birefnet = 0; }
         else if (a == "--birefnet")             { p.birefnet = 1; }
         else if (a == "--no-texture")           { p.texture = false; }
         else if (a == "--xatlas")               { p.xatlas = true; }
@@ -419,9 +551,10 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--faces")                { const char* v = need(a.c_str()); if (!v) return false;
                                                   std::string error;
                                                   if (!parse_faces_arg(v, p, error)) { fprintf(stderr, "[trellis] %s\n", error.c_str()); return false; } }
-        else if (a == "--atlas" || a == "--tex"){ const char* v = need(a.c_str()); if (!v) return false; p.tex = atoi(v); }
+        else if (a == "--atlas" || a == "--tex"){ const char* v = need(a.c_str()); if (!v) return false;
+                                                  std::string error;
+                                                  if (!parse_atlas_arg(v, p, error)) { fprintf(stderr, "[trellis] %s\n", error.c_str()); return false; } }
         else if (a == "--tex-res")              { const char* v = need(a.c_str()); if (!v) return false; p.tex_res = atoi(v); }
-        else if (a == "--normal-map")           { p.normal_map = true; }
         else if (a == "--cull-hidden")          { p.cull_hidden = true; }
         else if (a == "--ao-rays" || a == "--ao-radius") {
                                                   const char* v = need(a.c_str()); if (!v) return false;
@@ -432,6 +565,12 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--webp")                 { const char* v = need(a.c_str()); if (!v) return false;
                                                   p.webp = (std::strcmp(v,"off")==0 || std::strcmp(v,"0")==0 || std::strcmp(v,"false")==0) ? 0
                                                          : (std::strcmp(v,"on")==0 || std::strcmp(v,"1")==0 || std::strcmp(v,"true")==0) ? 1 : -1; }
+        else if (a == "--normal-map")           { // on|off, or a bare flag (= on)
+                                                  const char* v = i + 1 < argc ? argv[i + 1] : nullptr;
+                                                  auto is = [&](const char* w) { return v && std::strcmp(v, w) == 0; };
+                                                  if      (is("on")  || is("1") || is("true"))  { p.normal_map = 1; ++i; }
+                                                  else if (is("off") || is("0") || is("false")) { p.normal_map = 0; ++i; }
+                                                  else p.normal_map = 1; }
         else if (a == "--dump-bg")              { p.dump_bg = true; }
         else if (a == "--bg-only")              { p.bg_only = true; p.dump_bg = true; }
         else if (a == "--retopo")               { const char* g=need(a.c_str()); if (!g) return false;
@@ -458,7 +597,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--voxply")               { p.voxply = true; }
         else if (a == "--dump-slat")            { p.dump_slat = true; }
         else if (!a.empty() && a[0] == '-')     { fprintf(stderr, "[trellis] unknown option: %s\n", a.c_str()); return false; }
-        else if (positional == 0)               { if (p.image.empty()) p.image = a; else p.extra_images.push_back(a);
+        else if (positional == 0)               { if (p.image.empty()) p.image = a; else p.views.push_back(ViewSpec{ a, 0.0f, 0.0f });
                                                   positional = 1; }
         else if (positional == 1)               { p.output = a; positional = 2; }
         else                                    { fprintf(stderr, "[trellis] unexpected argument: %s\n", a.c_str()); return false; }
@@ -482,9 +621,11 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         fprintf(stderr,"[trellis] --retopo-no-weld-fill requires --retopo\n");
         return false;
     }
-    if (p.retopo_dual_pbr && (!p.retopo || p.family != ModelFamily::Trellis ||
-                              !p.cascade || p.hr_res != 1024 || p.tex_res != 512)) {
-        fprintf(stderr,"[trellis] --retopo-dual-pbr requires --model trellis, --retopo, --res 1024, and --tex-res 512\n");
+    const bool dual_pbr_ok = p.retopo && p.tex_res == 512 &&
+        (p.direct3d || !p.texture_mesh.empty() ||
+         (p.family == ModelFamily::Trellis && p.cascade && p.hr_res == 1024));
+    if (p.retopo_dual_pbr && !dual_pbr_ok) {
+        fprintf(stderr,"[trellis] --retopo-dual-pbr requires --retopo and --tex-res 512 (with --model trellis --res 1024, --model direct3d, or --texture-mesh)\n");
         return false;
     }
     return true;

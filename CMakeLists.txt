@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(trellis_cpp VERSION 0.8.1 LANGUAGES CXX C)
+project(trellis_cpp VERSION 0.9.1 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -94,6 +94,9 @@ add_library(trellis_core STATIC
   src/trellis_model.cpp
   src/dit.cpp
   src/flow_runner.cpp
+  src/multiview.cpp
+  src/mesh_io.cpp
+  src/mesh_voxelize.cpp
   src/ss_decoder.cpp
   src/mesh_glb.cpp
   src/dinov3.cpp
@@ -101,6 +104,9 @@ add_library(trellis_core STATIC
   src/naf.cpp
   src/sparse.cpp
   src/shape_decoder.cpp
+  src/shape_encoder.cpp
+  src/direct3d_geom.cpp
+  src/direct3d_dit.cpp
   src/dual_grid.cpp
   src/preprocess.cpp
   src/uv_bake.cpp
@@ -120,9 +126,12 @@ add_library(trellis_core STATIC
   src/quad_topology.cpp
   src/quad_component_cover.cpp
 )
-target_include_directories(trellis_core PUBLIC include ${GGML_DIR}/include ${CMAKE_SOURCE_DIR}/thirdparty/stb ${CMAKE_SOURCE_DIR}/thirdparty/xatlas ${CMAKE_SOURCE_DIR}/thirdparty/meshoptimizer ${CMAKE_SOURCE_DIR}/thirdparty/fqms)
+target_include_directories(trellis_core PUBLIC include ${GGML_DIR}/include ${CMAKE_SOURCE_DIR}/thirdparty/cgltf ${CMAKE_SOURCE_DIR}/thirdparty/stb ${CMAKE_SOURCE_DIR}/thirdparty/xatlas ${CMAKE_SOURCE_DIR}/thirdparty/meshoptimizer ${CMAKE_SOURCE_DIR}/thirdparty/fqms)
 target_compile_definitions(trellis_core PRIVATE TRELLIS_GIT_COMMIT="${TRELLIS_GIT_COMMIT}" TRELLIS_GIT_DIRTY=${TRELLIS_GIT_DIRTY} TRELLIS_BUILD_TIMESTAMP="${TRELLIS_BUILD_TIMESTAMP_UTC}" TRELLIS_APP_VERSION="${TRELLIS_APP_VERSION}")
 target_link_libraries(trellis_core PUBLIC ggml ggml-base ggml-cpu)
+# The voxeliser mirrors o-voxel's float arithmetic; FMA contraction (GCC's default on aarch64)
+# flips borderline triangle/box tests and moves dual vertices. Keep it off for portable results.
+set_source_files_properties(src/mesh_voxelize.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>")
 
 add_executable(trellis-refine-core tools/mesh_quad_matching/selective_refinement_core.cpp)
 target_link_libraries(trellis-refine-core PRIVATE trellis_core)
@@ -430,6 +439,9 @@ set_target_properties(trellis-test-uv-preset PROPERTIES BUILD_RPATH "${GGML_RPAT
 add_executable(trellis-test-uv-overlap-cover src/test_uv_overlap_cover.cpp)
 target_link_libraries(trellis-test-uv-overlap-cover PRIVATE trellis_core)
 
+add_executable(trellis-test-uv-normal src/test_uv_normal.cpp)
+target_link_libraries(trellis-test-uv-normal PRIVATE trellis_core)
+
 add_executable(trellis-test-dinov3 src/test_dinov3.cpp)
 target_link_libraries(trellis-test-dinov3 PRIVATE trellis_core)
 set_target_properties(trellis-test-dinov3 PROPERTIES BUILD_RPATH "${GGML_RPATH}")
@@ -453,6 +465,34 @@ set_target_properties(trellis-test-sparse-degenerate PROPERTIES BUILD_RPATH "${G
 add_executable(trellis-test-shape-dec src/test_shape_dec.cpp)
 target_link_libraries(trellis-test-shape-dec PRIVATE trellis_core)
 set_target_properties(trellis-test-shape-dec PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-mesh-io src/test_mesh_io.cpp)
+target_link_libraries(trellis-test-mesh-io PRIVATE trellis_core)
+set_target_properties(trellis-test-mesh-io PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-voxelize src/test_voxelize.cpp)
+target_link_libraries(trellis-test-voxelize PRIVATE trellis_core)
+set_target_properties(trellis-test-voxelize PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-shape-enc src/test_shape_enc.cpp)
+target_link_libraries(trellis-test-shape-enc PRIVATE trellis_core)
+set_target_properties(trellis-test-shape-enc PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-dinov3-hplus src/test_dinov3_hplus.cpp)
+target_link_libraries(trellis-test-dinov3-hplus PRIVATE trellis_core)
+set_target_properties(trellis-test-dinov3-hplus PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-d3dv3-dit src/test_d3dv3_dit.cpp)
+target_link_libraries(trellis-test-d3dv3-dit PRIVATE trellis_core)
+set_target_properties(trellis-test-d3dv3-dit PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-d3dv3-geom src/test_d3dv3_geom.cpp)
+target_link_libraries(trellis-test-d3dv3-geom PRIVATE trellis_core)
+set_target_properties(trellis-test-d3dv3-geom PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-multiview src/test_multiview.cpp src/trellis_args.cpp)
+target_link_libraries(trellis-test-multiview PRIVATE trellis_core)
+set_target_properties(trellis-test-multiview PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 
 add_executable(trellis-test-pixal3d src/test_pixal3d.cpp src/trellis_args.cpp)
 target_link_libraries(trellis-test-pixal3d PRIVATE trellis_core)
@@ -482,3 +522,11 @@ set_target_properties(trellis-server PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 add_executable(trellis-test-ss-full src/test_ss_full.cpp)
 target_link_libraries(trellis-test-ss-full PRIVATE trellis_core)
 set_target_properties(trellis-test-ss-full PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+# Test oracles built from upstream reference sources (not part of any release). Currently the
+# o-voxel voxeliser parity oracle, tools/ref_voxelize (docs/spec/31-mesh-refine.md):
+#   -DTRELLIS_BUILD_REF_ORACLES=ON -DTRELLIS_OVOXEL_SRC=<TRELLIS.2>/o-voxel/src/convert
+option(TRELLIS_BUILD_REF_ORACLES "Build reference-parity oracles (fetches Eigen)" OFF)
+if(TRELLIS_BUILD_REF_ORACLES)
+  add_subdirectory(tools/ref_voxelize)
+endif()

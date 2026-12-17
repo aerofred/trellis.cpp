@@ -56,15 +56,15 @@ void dilate(std::vector<T>& img, std::vector<uint8_t> mask, int W) {
 
 }  // namespace
 
-DetailBakeStats bake_detail_maps(BakedMesh& lo, const std::vector<float>& hi_verts,
-                                 const std::vector<int32_t>& hi_faces, const TriBvh& hi_bvh,
-                                 const DetailBakeParams& prm, std::vector<uint8_t>& normal_rgba) {
+DetailBakeStats bake_ambient_occlusion(BakedMesh& lo, const std::vector<float>& hi_verts,
+                                       const std::vector<int32_t>& hi_faces, const TriBvh& hi_bvh,
+                                       const DetailBakeParams& prm) {
     const auto t_start = std::chrono::steady_clock::now();
     DetailBakeStats st;
     const int T = lo.T;
     const int64_t V = (int64_t)lo.verts.size() / 3, F = (int64_t)lo.faces.size() / 3;
-    normal_rgba.assign((size_t)T * T * 4, 0);
-    if (T <= 0 || F == 0) return st;
+    const int rays = std::max(0, prm.ao_rays);
+    if (T <= 0 || F == 0 || rays == 0 || lo.mr.size() != (size_t)T * T * 4) return st;
 
     // Smooth normals exactly as the GLB exports them (the weld is rotation-invariant, so
     // computing them in TRELLIS space gives the exported ones up to the global axis swap).
@@ -80,19 +80,6 @@ DetailBakeStats bake_detail_maps(BakedMesh& lo, const std::vector<float>& hi_ver
     for (int64_t v = 0; v < HV; ++v) {
         const V3 n = normalized(at(hn, v));
         hn[3*v] = n.x; hn[3*v+1] = n.y; hn[3*v+2] = n.z;
-    }
-
-    // Per low triangle: T = dP/du, B = dP/dv (unit), the frame screen derivatives rebuild.
-    std::vector<V3> ftan((size_t)F), fbit((size_t)F);
-    for (int64_t f = 0; f < F; ++f) {
-        const int32_t i0 = lo.faces[3*f], i1 = lo.faces[3*f+1], i2 = lo.faces[3*f+2];
-        const V3 e1 = at(lo.verts, i1) - at(lo.verts, i0), e2 = at(lo.verts, i2) - at(lo.verts, i0);
-        const float du1 = lo.uv[2*i1] - lo.uv[2*i0], dv1 = lo.uv[2*i1+1] - lo.uv[2*i0+1];
-        const float du2 = lo.uv[2*i2] - lo.uv[2*i0], dv2 = lo.uv[2*i2+1] - lo.uv[2*i0+1];
-        const float det = du1 * dv2 - du2 * dv1;
-        if (std::fabs(det) < 1e-14f) { ftan[f] = {0, 0, 0}; fbit[f] = {0, 0, 0}; continue; }
-        ftan[f] = normalized((e1 * dv2 - e2 * dv1) * (1.0f / det), {0, 0, 0});
-        fbit[f] = normalized((e2 * du1 - e1 * du2) * (1.0f / det), {0, 0, 0});
     }
 
     // Rasterize the atlas at texel centres (same rule as uv_bake); first triangle wins.
@@ -124,7 +111,6 @@ DetailBakeStats bake_detail_maps(BakedMesh& lo, const std::vector<float>& hi_ver
     std::vector<float> ao((size_t)T * T, 1.0f);
     std::atomic<size_t> next{0}, missed{0};
     std::atomic<long long> ao_sum{0};   // in 1/65536 units
-    const int rays = std::max(0, prm.ao_rays);
     auto work = [&]() {
         size_t local_missed = 0; long long local_ao = 0;
         for (;;) {
@@ -158,40 +144,24 @@ DetailBakeStats bake_detail_maps(BakedMesh& lo, const std::vector<float>& hi_ver
                     ++local_missed;
                 }
 
-                // Encode: solve [T B N] c = h (Cramer), so normalize(T*cx + B*cy + N*cz) == h.
-                V3 cvec = {0, 0, 1};
-                const V3 Tt = ftan[(size_t)tx.f], Bt = fbit[(size_t)tx.f];
-                const float det = dot(Tt, cross(Bt, N));
-                if (std::fabs(det) > 1e-4f) {
-                    cvec = { dot(h, cross(Bt, N)) / det, dot(Tt, cross(h, N)) / det, dot(Tt, cross(Bt, h)) / det };
-                    cvec = normalized(cvec);
+                // Cosine-weighted, stratified in the polar term, rotated per texel.
+                const V3 axis = std::fabs(h.x) < 0.7f ? V3{1, 0, 0} : V3{0, 1, 0};
+                const V3 u = normalized(cross(h, axis)), v = cross(h, u);
+                const V3 origin = Q + h * prm.ray_eps;
+                const float org[3] = {origin.x, origin.y, origin.z};
+                const float rot = unit(hash32((uint32_t)tx.t * 9781u + 17u)) * 6.2831853f;
+                int occ = 0;
+                for (int r = 0; r < rays; ++r) {
+                    const float r1 = (r + unit(hash32((uint32_t)tx.t * 31u + (uint32_t)r * 7919u + 1u))) / rays;
+                    const float phi = rot + r * 2.39996323f;   // golden-angle spiral
+                    const float rr = std::sqrt(r1);
+                    const V3 dir = u * (rr * std::cos(phi)) + v * (rr * std::sin(phi)) + h * std::sqrt(std::max(0.0f, 1.0f - r1));
+                    const float dd[3] = {dir.x, dir.y, dir.z};
+                    if (hi_bvh.occluded(org, dd, prm.ao_radius)) ++occ;
                 }
-                uint8_t* o = &normal_rgba[4 * (size_t)tx.t];
-                auto enc = [](float v) { const float q = (v * 0.5f + 0.5f) * 255.0f + 0.5f; return (uint8_t)std::min(255.0f, std::max(0.0f, q)); };
-                o[0] = enc(cvec.x); o[1] = enc(cvec.y); o[2] = enc(cvec.z); o[3] = 255;
-
-                if (rays > 0) {
-                    // Cosine-weighted, stratified in the polar term, rotated per texel.
-                    const V3 axis = std::fabs(h.x) < 0.7f ? V3{1, 0, 0} : V3{0, 1, 0};
-                    const V3 u = normalized(cross(h, axis)), v = cross(h, u);
-                    const V3 origin = Q + h * prm.ray_eps;
-                    const float org[3] = {origin.x, origin.y, origin.z};
-                    const float rot = unit(hash32((uint32_t)tx.t * 9781u + 17u)) * 6.2831853f;
-                    int occ = 0;
-                    for (int r = 0; r < rays; ++r) {
-                        const float r1 = (r + unit(hash32((uint32_t)tx.t * 31u + (uint32_t)r * 7919u + 1u))) / rays;
-                        const float phi = rot + r * 2.39996323f;   // golden-angle spiral
-                        const float rr = std::sqrt(r1);
-                        const V3 dir = u * (rr * std::cos(phi)) + v * (rr * std::sin(phi)) + h * std::sqrt(std::max(0.0f, 1.0f - r1));
-                        const float dd[3] = {dir.x, dir.y, dir.z};
-                        if (hi_bvh.occluded(org, dd, prm.ao_radius)) ++occ;
-                    }
-                    const float a = 1.0f - (float)occ / rays;
-                    ao[(size_t)tx.t] = a;
-                    local_ao += (long long)(a * 65536.0f);
-                } else {
-                    local_ao += 65536;
-                }
+                const float a = 1.0f - (float)occ / rays;
+                ao[(size_t)tx.t] = a;
+                local_ao += (long long)(a * 65536.0f);
             }
         }
         missed += local_missed;
@@ -205,15 +175,10 @@ DetailBakeStats bake_detail_maps(BakedMesh& lo, const std::vector<float>& hi_ver
     st.missed = missed;
     st.mean_ao = st.texels ? (double)ao_sum / 65536.0 / st.texels : 1.0;
 
-    // Gutters: nearest covered value, so filtering never reaches a flat or black texel.
-    dilate<4>(normal_rgba, covered, T);
-    for (size_t t = 0; t < covered.size(); ++t)
-        if (!covered[t] && normal_rgba[4*t+3] == 0) { normal_rgba[4*t] = 128; normal_rgba[4*t+1] = 128; normal_rgba[4*t+2] = 255; normal_rgba[4*t+3] = 255; }
-    if (rays > 0) {
-        dilate<1>(ao, covered, T);
-        for (size_t t = 0; t < ao.size(); ++t)
-            lo.mr[4*t] = (uint8_t)std::min(255.0f, std::max(0.0f, ao[t] * 255.0f + 0.5f));
-    }
+    // Gutters: nearest covered value, so filtering never reaches an unshaded texel.
+    dilate<1>(ao, covered, T);
+    for (size_t t = 0; t < ao.size(); ++t)
+        lo.mr[4*t] = (uint8_t)std::min(255.0f, std::max(0.0f, ao[t] * 255.0f + 0.5f));
     st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     return st;
 }

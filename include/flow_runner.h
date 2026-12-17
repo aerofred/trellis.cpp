@@ -7,6 +7,7 @@
 #include <map>
 #include <string>
 #include "dit.h"
+#include "multiview.h"
 
 struct ggml_context;
 struct ggml_cgraph;
@@ -77,27 +78,34 @@ std::vector<float> sample_flow(const FlowFwd& fwd, std::vector<float> sample,
                                const SamplerParams& sp,
                                std::vector<std::vector<float>>* trace = nullptr);
 
-// How sample_flow_multi combines several views (TRELLIS v1's multi-image samplers).
-//   average == false  "stochastic": each step is conditioned on ONE view (both CFG branches),
-//                     chosen by weighted round-robin, so a run costs what a single image costs.
-//   average == true   "multidiffusion": each step takes the weighted mean of every view's
-//                     conditional velocity before guidance; N (+1 when guided) forwards per step.
-// `weights` (one per view, missing = 1, 0 = unused) set each view's share of the steps or of
-// the mean. The extra views only act while the flow time t (1 = noise -> 0 = clean) lies in
-// [t_lo, t_hi]; outside it the first view conditions alone. Early steps (high t) settle the
-// overall shape, late ones the detail.
-struct MultiView {
-    bool average = false;
-    std::vector<float> weights;
-    float t_lo = 0.0f, t_hi = 1.0f;
+// Multi-view conditioning (docs/spec/30-multiview.md). All views share one negative (the zero
+// tensor), evaluated once per guided step. `mode` picks how the views are combined:
+//   Blend           every step runs the guided velocity (guidance interval, CFG, CFG-rescale)
+//                   once per view and blends the per-view velocities token by token with
+//                   `weights` -- the reference FlowEulerMultiViewGuidanceIntervalSampler.
+//                   V+1 forwards per guided step instead of 2V.
+//   Stochastic      each step is conditioned on ONE view (both CFG branches), chosen by
+//                   weighted round-robin, so a run costs what a single image costs (TRELLIS v1).
+//   MultiDiffusion  each step takes the weighted mean of every view's conditional velocity
+//                   before guidance (TRELLIS v1); V (+1 when guided) forwards per step.
+// `view_weights` (one per view, missing = 1, 0 = unused) scale each view: its share of the
+// stochastic steps, of the multidiffusion mean, or of the per-token blend (renormalised per
+// token). The extra views only act while the flow time t (1 = noise -> 0 = clean) lies in
+// [t_lo, t_hi]; outside it view 0 conditions alone. Early steps settle the overall shape,
+// late ones the detail.
+struct MultiViewCond {
+    std::vector<FlowCond> cond;            // one per view
+    FlowCond              neg;             // shared negative (all views use the same zeros)
+    const float*          weights = nullptr;  // [V * n_tok] view-major, from view_weights_*
+                                              //   (Blend only; the other modes ignore it)
+    int                   n_tok   = 0;        // sample.size() / n_tok = channels per token
+    MultiViewMode         mode    = MultiViewMode::Blend;
+    std::vector<float>    view_weights;       // per-view scale, missing = 1
+    float                 t_lo = 0.0f, t_hi = 1.0f;
 };
-
-// Several views of one object. `conds` holds one positive branch per view, all with the
-// runner's token count; `neg_cond` is shared (it is image-free). With one view this is
-// sample_flow.
-std::vector<float> sample_flow_multi(const FlowFwd& fwd, std::vector<float> sample,
-                                     const std::vector<FlowCond>& conds, const MultiView& mv,
-                                     const FlowCond& neg_cond, const SamplerParams& sp,
-                                     std::vector<std::vector<float>>* trace = nullptr);
+// V == 1 delegates to sample_flow (bit-identical, weights ignored).
+std::vector<float> sample_flow_mv(const FlowFwd& fwd, std::vector<float> sample,
+                                  const MultiViewCond& mv, const SamplerParams& sp,
+                                  std::vector<std::vector<float>>* trace = nullptr);
 
 } // namespace trellis
